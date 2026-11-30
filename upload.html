@@ -271,7 +271,8 @@ $("findForm").addEventListener("submit", async e => {
   try {
     const r = await api("GET", null, {action: "lookup", usn});
     if (r.submitted) {
-      msg($("findMsg"), "Photos for " + usn + " were already submitted on " + r.submitted + ". Contact the organiser if something needs to change.", "error");
+      msg($("findMsg"), "✓ Your photos and certificates for " + usn + " were received on " + r.submitted +
+        ". You're done; there's nothing more to submit. Contact the organiser only if something needs to change.", "success");
       return;
     }
     if (!r.student.activities.length) {
@@ -371,6 +372,10 @@ function buildSlot(slot) {
       }
     }
     if (file.size > MAX_FILE) { alertSlot(slot, `Certificate "${f.name}" is ${mb(f.size)}. It must be under 10 MB.`); return; }
+    if (file === f) {   // keep a copy in the page so the phone can't take the file away before upload
+      try { file = await inMemory(f); }
+      catch (e) { alertSlot(slot, `Couldn't read "${f.name}" from your phone. Choose it again from your Gallery or Files (download it first if it's in Google Photos or Drive).`); return; }
+    }
     slot.cert = file; render(slot);
   });
   slot.el = box;
@@ -396,7 +401,7 @@ function addPhotos(slot, files) {
         const i = slot.photos.indexOf(p);
         if (i >= 0) { URL.revokeObjectURL(p.url); slot.photos.splice(i, 1); }
         render(slot);
-        alertSlot(slot, `"${file.name}" can't be used (${mb(file.size)}, unreadable format). Choose a different photo or take a screenshot of it.`);
+        alertSlot(slot, `"${file.name}" couldn't be read from your phone. Add it again from your Gallery (download it first if it's in Google Photos or Drive), or choose a different photo.`);
         return;
       }
       render(slot);
@@ -472,7 +477,31 @@ async function shrink(file) {
     if (blob && !(plain && file.size <= blob.size)) return blob;
   }
   // Not decodable: send as-is only if it is a normal photo type and small enough.
-  return /^image\/(jpeg|png|webp)$/.test(normType(file)) && file.size <= MAX_FILE * 0.7 ? file : null;
+  if (!(/^image\/(jpeg|png|webp)$/.test(normType(file)) && file.size <= MAX_FILE * 0.7)) return null;
+  try { return await inMemory(file); } catch (e) { return null; }
+}
+
+/**
+ * Copies a chosen file into the page's memory. On Android a picked file (especially from Google
+ * Photos or Drive) can become unreadable minutes later; reading it at once avoids that.
+ */
+async function inMemory(file) {
+  const buf = await file.arrayBuffer();
+  return new File([buf], file.name || "file", {type: normType(file)});
+}
+
+/** A readable message for any error, including the odd non-Error objects phones throw. */
+function errText(e) {
+  return (e && e.message) || (e && e.name) || (typeof e === "string" && e) || "your phone could not read this file";
+}
+
+/** Shows the finished screen. */
+function showDone(text) {
+  $("uploadForm").classList.add("hidden");
+  $("done").classList.remove("hidden");
+  $("doneMsg").innerHTML = "<strong>Submitted.</strong><br><br>";
+  $("doneMsg").append(text);
+  window.scrollTo({top: 0, behavior: "smooth"});
 }
 
 // ---- Submit ----
@@ -507,7 +536,12 @@ $("uploadForm").addEventListener("submit", async e => {
       s.photos.forEach((p, i) => jobs.push({slot: s.key, blob: p.blob, label: `photo ${i + 1} of "${s.name}" (${p.file.name})`, name: `${student.usn}_${s.key}_${i + 1}${ext(p.blob)}`, put: id => files[s.key].photos[i] = id}));
       if (s.cert) jobs.push({slot: s.key, blob: s.cert, label: `the certificate for "${s.name}" (${s.cert.name})`, name: "certificate_" + s.cert.name, put: id => files[s.key].cert = id});
     });
-    if (college() && tpl) { files.template = []; jobs.push({slot: "template", blob: tpl, label: `the college template (${tpl.name})`, name: tpl.name, put: id => files.template.push(id)}); }
+    if (college() && tpl) {
+      let tplFile;
+      try { tplFile = await inMemory(tpl); }
+      catch (e) { throw new Error(`Couldn't read your college template (${tpl.name}) from your phone. Choose it again, then press Submit.`); }
+      files.template = []; jobs.push({slot: "template", blob: tplFile, label: `the college template (${tpl.name})`, name: tpl.name, put: id => files.template.push(id)});
+    }
 
     let done = 0;
     const tick = () => { $("bar").style.width = (done / jobs.length * 100) + "%"; msg($("progressTxt"), `Uploaded ${done} of ${jobs.length} files`); };
@@ -523,8 +557,13 @@ $("uploadForm").addEventListener("submit", async e => {
             id = (await retry(() => api("POST", {action: "upload", token, slot: job.slot, name: job.name, type: mime(job.blob), data}))).id;
             uploaded.set(job.blob, id);
           } catch (err) {
-            report("upload", err.message, job.blob, job.label);
-            throw new Error(`Couldn't upload ${job.label}: ${err.message === "Failed to fetch" ? "the connection dropped" : err.message}.`);
+            const m = errText(err);
+            if (/already submitted/i.test(m)) throw err;   // handled below as success
+            report("upload", m, job.blob, job.label);
+            const hint = m === "Failed to fetch" ? "the connection dropped"
+              : /read|NotReadable|NotFound|could not read/i.test(m) ? "your phone could not read this photo. Remove it (×) and add it again from your Gallery"
+              : m;
+            throw new Error(`Couldn't upload ${job.label}: ${hint}.`);
           }
         }
         job.put(id);
@@ -534,19 +573,22 @@ $("uploadForm").addEventListener("submit", async e => {
     await Promise.all(Array.from({length: Math.min(PARALLEL, jobs.length)}, worker));
 
     msg($("progressTxt"), "Saving your submission…");
-    const r = await api("POST", {action: "submit", token, files, details: {
+    // Retried like uploads; if the first try was saved but its reply was lost, the retry
+    // answers "already submitted", which is shown as success below.
+    const r = await retry(() => api("POST", {action: "submit", token, files, details: {
       dept: $("dept").value, batch: $("batch").value, hod: $("hod").value,
       coord: $("coord").value, desig: $("desig").value,
       format: college() ? "college" : "standard", notes: $("notes").value
-    }});
-    $("uploadForm").classList.add("hidden");
-    $("done").classList.remove("hidden");
-    $("doneMsg").innerHTML = "<strong>Submitted.</strong><br><br>";
-    $("doneMsg").append(`${r.photos} photos and ${slots.length} ${slots.length === 1 ? "certificate" : "certificates"} for ${slots.length} ${slots.length === 1 ? "activity" : "activities"} were received for ${student.usn}. Your report will be prepared from these. You can close this page.`);
-    window.scrollTo({top: 0, behavior: "smooth"});
+    }}));
+    showDone(`${r.photos} photos and ${slots.length} ${slots.length === 1 ? "certificate" : "certificates"} for ${slots.length} ${slots.length === 1 ? "activity" : "activities"} were received for ${student.usn}. Your report will be prepared from these. You can close this page.`);
   } catch (err) {
-    if (!/^Couldn't upload/.test(err.message)) report("submit", err.message);
-    msg(box, (err.message === "Failed to fetch" ? "The connection dropped." : err.message) +
+    const m = errText(err);
+    if (/already submitted/i.test(m)) {   // saved earlier (e.g. reply lost on a weak connection)
+      showDone(`Your photos and certificates for ${student.usn} have already been received. You're done; there's nothing more to submit. You can close this page.`);
+      return;
+    }
+    if (!/^Couldn't upload/.test(m)) report("submit", m);
+    msg(box, (m === "Failed to fetch" ? "The connection dropped." : m) +
       " Your submission is not complete yet. If it says a photo can't be used, remove it (×) and add another, then press Submit again." +
       " If it keeps failing, use Wi-Fi or another phone, or send a screenshot of this message to Connect4Society.", "error");
   } finally {
