@@ -36,6 +36,10 @@ const REG_TABS = [
 const SUB_SHEET = "Submissions";               // one row per student
 const ACT_SHEET = "Submission Activities";     // one row per student per activity
 
+// Students may change their submission after submitting (they confirm their registered phone
+// number first). Set to false to lock all submissions, e.g. once reports are being generated.
+const ALLOW_EDITS = true;
+
 const MIN_PHOTOS = 3;
 const MAX_PHOTOS = 10;
 const MAX_FILE_BYTES = 10 * 1024 * 1024;       // per file, after the page compresses photos
@@ -71,6 +75,7 @@ function doPost(e) {
       case "upload": return json_(upload_(data));
       case "submit": return json_(submit_(data));
       case "log":    return json_(log_(data));
+      case "edit":   return json_(edit_(data));
       case undefined:
       case "":
       case "register": return json_(register_(data));
@@ -124,10 +129,88 @@ function lookup_(rawUsn) {
   const done = findSubmission_(usn);
   return {
     success: true,
-    student: {usn: usn, name: reg.name, college: reg.college, email: maskEmail_(reg.email),
-              phone: maskPhone_(reg.phone), points: reg.points || String(reg.activities.length * 20),
-              registered: reg.registered, activities: reg.activities},
+    student: studentInfo_(usn, reg),
     submitted: done ? Utilities.formatDate(done, Session.getScriptTimeZone(), "d MMM yyyy, h:mm a") : "",
+    editable: ALLOW_EDITS,
+    minPhotos: MIN_PHOTOS, maxPhotos: MAX_PHOTOS
+  };
+}
+
+function studentInfo_(usn, reg) {
+  return {usn: usn, name: reg.name, college: reg.college, email: maskEmail_(reg.email),
+          phone: maskPhone_(reg.phone), points: reg.points || String(reg.activities.length * 20),
+          registered: reg.registered, activities: reg.activities};
+}
+
+/**
+ * Opens a finished submission for changes. The student must give the phone number from their
+ * on-spot registration. Returns their saved details and files (with small previews) and an
+ * edit token for upload_ / submit_.
+ */
+function edit_(d) {
+  if (!ALLOW_EDITS) return fail_("Changes are closed now. Contact the organiser.");
+  const usn = normUsn_(d.usn);
+  const reg = usn && findRegistration_(usn);
+  if (!reg) return fail_("No on-spot registration found for this USN.");
+
+  const cache = CacheService.getScriptCache(), tries = "edittry_" + usn;
+  const failed = Number(cache.get(tries) || 0);
+  if (failed >= 5) return fail_("Too many wrong phone numbers. Try again in 15 minutes.");
+  const given = String(d.phone || "").replace(/\D/g, "").slice(-10);
+  if (!reg.phone || given.length !== 10 || given !== reg.phone.slice(-10)) {
+    cache.put(tries, String(failed + 1), 900);
+    return fail_("That phone number doesn't match the one you gave at registration.");
+  }
+  cache.remove(tries);
+
+  const sub = lastRowFor_(book_().getSheetByName(SUB_SHEET), usn);
+  if (!sub) return fail_("No submission found for this USN yet. Submit normally first.");
+  const idOf = link => (String(link).match(/[?&]id=([\w-]+)/) || [])[1];
+  const preview = id => {
+    try {
+      const file = DriveApp.getFileById(id);
+      if (file.isTrashed()) return null;
+      let thumb = "";
+      try { const t = file.getThumbnail(); if (t) thumb = "data:" + (t.getContentType() || "image/png") + ";base64," + Utilities.base64Encode(t.getBytes()); } catch (e) {}
+      return {id: id, name: file.getName(), thumb: thumb};
+    } catch (e) { return null; }
+  };
+
+  // Drive folders, as when submitting for the first time.
+  const lock = LockService.getScriptLock();
+  lock.waitLock(20000);
+  let state;
+  try {
+    let student;
+    try { student = DriveApp.getFolderById(idOf(sub[14])); } catch (e) { student = child_(uploadRoot_(), usn + " - " + reg.name); }
+    const folders = {};
+    reg.activities.forEach((a, i) => folders["a" + i] = child_(student, a).getId());
+    folders.template = child_(student, "College report template").getId();
+    state = {usn: usn, student: student.getId(), folders: folders, edit: true};
+  } finally {
+    lock.releaseLock();
+  }
+
+  // Files saved last time, per activity.
+  const files = {};
+  const actSheet = book_().getSheetByName(ACT_SHEET);
+  const actRows = actSheet && actSheet.getLastRow() > 1
+    ? actSheet.getRange(2, 1, actSheet.getLastRow() - 1, ACT_HEADERS.length).getValues().filter(r => normUsn_(r[1]) === usn) : [];
+  reg.activities.forEach((a, i) => {
+    const row = actRows.filter(r => String(r[4]).trim().toLowerCase() === a.trim().toLowerCase()).pop();
+    const photos = row ? String(row[6]).split(",").map(idOf).filter(Boolean).map(preview).filter(Boolean) : [];
+    const certId = row ? idOf(row[7]) : null;
+    files["a" + i] = {photos: photos, cert: certId ? preview(certId) : null};
+  });
+  const template = String(sub[10] || "").split(",").map(idOf).filter(Boolean).map(preview).filter(Boolean)
+    .map(f => ({id: f.id, name: f.name}));
+
+  const token = Utilities.getUuid();
+  CacheService.getScriptCache().put("up_" + token, JSON.stringify(state), 21600);
+  return {
+    success: true, token: token, student: studentInfo_(usn, reg), files: files, template: template,
+    details: {dept: sub[4], batch: sub[5], coord: sub[6], desig: sub[7], hod: sub[8],
+              format: /college/i.test(sub[9]) ? "college" : "standard", notes: sub[11]},
     minPhotos: MIN_PHOTOS, maxPhotos: MAX_PHOTOS
   };
 }
@@ -213,19 +296,63 @@ function submit_(d) {
   const lock = LockService.getScriptLock();
   lock.waitLock(20000);
   try {
-    if (findSubmission_(usn)) return fail_("Photos for this USN were already submitted.");
-    const now = new Date();
-    sheet_(SUB_SHEET, SUB_HEADERS).appendRow([now, usn, reg.name, reg.college, details.dept, details.batch,
-      details.coord, details.desig, details.hod, details.format, template, details.notes,
-      reg.activities.join(" | "), total, link(state.student)]);
+    const subSheet = sheet_(SUB_SHEET, SUB_HEADERS);
     const act = sheet_(ACT_SHEET, ACT_HEADERS);
+    let firstTime = new Date(), edited = "";
+    if (state.edit) {
+      // Replace the earlier rows; keep the original submission time and record the edit time.
+      const old = lastRowFor_(subSheet, usn);
+      if (old && old[0]) firstTime = old[0];
+      edited = new Date();
+      deleteRowsFor_(subSheet, usn);
+      deleteRowsFor_(act, usn);
+      if (subSheet.getRange(1, 16).getValue() !== "Last edited") subSheet.getRange(1, 16).setValue("Last edited").setFontWeight("bold");
+    } else if (findSubmission_(usn)) {
+      return fail_("Photos for this USN were already submitted.");
+    }
+    const now = firstTime;
+    subSheet.appendRow([now, usn, reg.name, reg.college, details.dept, details.batch,
+      details.coord, details.desig, details.hod, details.format, template, details.notes,
+      reg.activities.join(" | "), total, link(state.student), edited]);
     rows.forEach(r => act.appendRow([now, usn, reg.name, reg.college, r.activity,
       r.photos.length, r.photos.join(", "), r.cert, r.folder]));
   } finally {
     lock.releaseLock();
   }
-  CacheService.getScriptCache().remove("up_" + d.token);
-  return {success: true, photos: total};
+  // An edit token stays valid (6 hours), so a retry after a lost reply simply saves again.
+  if (!state.edit) CacheService.getScriptCache().remove("up_" + d.token);
+
+  if (state.edit) {
+    // Move photos the student removed (and leftovers from failed tries) to Drive's bin.
+    const keep = {};
+    reg.activities.forEach((a, i) => {
+      const got = files["a" + i] || {};
+      (got.photos || []).forEach(id => keep[id] = 1);
+      if (got.cert) keep[got.cert] = 1;
+    });
+    (files.template || []).forEach(id => keep[id] = 1);
+    Object.keys(state.folders).forEach(k => {
+      try {
+        const it = DriveApp.getFolderById(state.folders[k]).getFiles();
+        while (it.hasNext()) { const file = it.next(); if (!keep[file.getId()]) file.setTrashed(true); }
+      } catch (e) { /* leave it */ }
+    });
+  }
+  return {success: true, photos: total, edited: !!state.edit};
+}
+
+/** The last row in a sheet whose USN (column B) matches, or null. */
+function lastRowFor_(sh, usn) {
+  if (!sh || sh.getLastRow() < 2) return null;
+  const rows = sh.getRange(2, 1, sh.getLastRow() - 1, sh.getLastColumn()).getValues();
+  for (let i = rows.length - 1; i >= 0; i--) if (normUsn_(rows[i][1]) === usn) return rows[i];
+  return null;
+}
+/** Deletes every row whose USN (column B) matches. */
+function deleteRowsFor_(sh, usn) {
+  if (!sh || sh.getLastRow() < 2) return;
+  const usns = sh.getRange(2, 2, sh.getLastRow() - 1, 1).getValues();
+  for (let i = usns.length - 1; i >= 0; i--) if (normUsn_(usns[i][0]) === usn) sh.deleteRow(i + 2);
 }
 
 /** Records a failed upload in the "Upload problems" tab so organisers can see what went wrong. */

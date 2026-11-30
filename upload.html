@@ -102,6 +102,15 @@ footer a{color:var(--blue)}
       <button class="primary" type="submit" id="findBtn">Next →</button>
     </form>
     <div id="findMsg" role="status" aria-live="polite"></div>
+    <div id="editBox" class="hidden" style="margin-top:16px">
+      <h3 style="margin:0 0 6px">Need to change something?</h3>
+      <p class="hint" style="margin:0 0 12px">You can change your photos, certificates or details. To make sure it's you, enter the phone number you gave at on-spot registration.</p>
+      <div class="row">
+        <input id="editPhone" type="tel" inputmode="numeric" maxlength="10" placeholder="10-digit phone number" aria-label="Registered phone number" style="text-transform:none">
+        <button class="secondary" type="button" id="editBtn">Edit my submission</button>
+      </div>
+      <div id="editMsg" role="status" aria-live="polite"></div>
+    </div>
   </section>
 
   <!-- Step 2: details + photos -->
@@ -210,7 +219,7 @@ const PARALLEL = 2;          // files uploaded at once per phone; fewer is stead
 const RETRIES = 12;          // retried with growing pauses (1s, 2s, 4s … up to 20s): about 3 minutes in total
 const REQUEST_TIMEOUT = 90000; // a single request that hangs this long is abandoned and retried
 // Errors that will not go away by trying again.
-const FINAL = /not accepted|larger than|was empty|expired|Unknown activity|already submitted|No on-spot|missing|needs at least|Upload the certificate|template/i;
+const FINAL = /not accepted|larger than|was empty|expired|Unknown activity|already submitted|No on-spot|missing|needs at least|Upload the certificate|template|doesn't match|Too many wrong|closed now|No submission found/i;
 
 /** Runs fn, retrying when the server is busy (e.g. many students submitting at once). */
 async function retry(fn) {
@@ -268,11 +277,13 @@ $("findForm").addEventListener("submit", async e => {
   if (!usn) { msg($("findMsg"), "Enter your USN.", "error"); return; }
   $("findBtn").disabled = true; $("findBtn").textContent = "Checking…";
   msg($("findMsg"), "");
+  $("editBox").classList.add("hidden");
   try {
     const r = await api("GET", null, {action: "lookup", usn});
     if (r.submitted) {
       msg($("findMsg"), "✓ Your photos and certificates for " + usn + " were received on " + r.submitted +
-        ". You're done; there's nothing more to submit. Contact the organiser only if something needs to change.", "success");
+        ". You're done; there's nothing more to submit." + (r.editable ? "" : " Contact the organiser if something needs to change."), "success");
+      if (r.editable) { editUsn = usn; msg($("editMsg"), ""); $("editBox").classList.remove("hidden"); }
       return;
     }
     if (!r.student.activities.length) {
@@ -288,7 +299,52 @@ $("findForm").addEventListener("submit", async e => {
   }
 });
 
+// ---- Editing a finished submission ----
+let editUsn = "";     // USN shown as already submitted
+let editing = null;   // {token, template:[{id,name}]} while changing a submission
+
+$("editBtn").addEventListener("click", async () => {
+  const phone = $("editPhone").value.replace(/\D/g, "");
+  if (phone.length !== 10) { msg($("editMsg"), "Enter the 10-digit phone number you gave at registration.", "error"); return; }
+  $("editBtn").disabled = true; $("editBtn").textContent = "Opening…";
+  msg($("editMsg"), "");
+  try {
+    const r = await retry(() => api("POST", {action: "edit", usn: editUsn, phone}));
+    student = r.student; MIN = r.minPhotos || 3; MAX = r.maxPhotos || 10;
+    editing = {token: r.token, template: r.template || []};
+    showForm();
+    // Saved details
+    const dt = r.details || {};
+    ["dept", "batch", "hod", "coord", "desig", "notes"].forEach(k => { if (dt[k] != null) $(k).value = dt[k]; });
+    document.querySelector(`input[name="format"][value="${dt.format === "college" ? "college" : "standard"}"]`).checked = true;
+    $("templateBox").classList.toggle("hidden", !college());
+    showSavedTemplate();
+    // Saved photos and certificates
+    slots.forEach(s => {
+      const saved = (r.files || {})[s.key] || {};
+      s.photos = (saved.photos || []).map(f => ({existing: true, id: f.id, url: f.thumb || "", file: {name: f.name || "saved photo"}, blob: null, ready: Promise.resolve()}));
+      s.cert = saved.cert ? {existing: true, id: saved.cert.id, name: saved.cert.name || "saved certificate"} : null;
+      render(s);
+    });
+  } catch (err) {
+    msg($("editMsg"), errText(err) === "Failed to fetch" ? "Couldn't reach the server. Check your internet and try again." : errText(err), "error");
+  } finally {
+    $("editBtn").disabled = false; $("editBtn").textContent = "Edit my submission";
+  }
+});
+
+function showSavedTemplate() {
+  if (!editing || $("template").files[0] || !editing.template.length) return;
+  $("templateName").innerHTML = "Saved: <strong></strong> (choose a file only to replace it)";
+  $("templateName").querySelector("strong").textContent = editing.template.map(t => t.name).join(", ");
+}
+
 function showForm() {
+  const ed = !!editing;
+  document.querySelector("#page2 .step-label").textContent = ed ? "Editing · Step 1 of 2" : "Step 2 of 3";
+  document.querySelector("#page3 .step-label").textContent = ed ? "Editing · Step 2 of 2" : "Step 3 of 3";
+  document.querySelector("#page3 h2").textContent = ed ? "Change photos and certificates" : "Photos and certificates";
+  $("submitBtn").textContent = ed ? "Save changes" : "Submit";
   $("r_name").value = student.name || "—";
   $("r_usn").value = student.usn;
   $("r_college").value = student.college || "—";
@@ -317,13 +373,14 @@ function page(n) {
 $("toPhotos").addEventListener("click", () => {
   const bad = [...$("page2").querySelectorAll("input[required]")].find(i => !i.checkValidity());
   if (bad) { bad.reportValidity(); return; }
-  const tpl = $("template").files[0];
+  const tpl = $("template").files[0] || (editing && editing.template.length);
   if (college() && !tpl) { $("template").closest(".field").scrollIntoView({block: "center"}); $("templateName").textContent = "Choose your college's report template, or pick the standard format."; return; }
   page(3);
 });
 $("back2").addEventListener("click", () => page(2));
 
 $("changeUsn").addEventListener("click", () => {
+  if (editing) { location.reload(); return; }   // start fresh rather than mix two students' files
   $("uploadForm").classList.add("hidden");
   $("stepFind").classList.remove("hidden");
   $("usn").focus();
@@ -337,6 +394,7 @@ $("template").addEventListener("change", () => {
   const f = $("template").files[0];
   $("templateName").innerHTML = f ? "<strong></strong>" : "No file chosen";
   if (f) $("templateName").firstChild.textContent = f.name + " (" + mb(f.size) + ")";
+  else showSavedTemplate();
 });
 
 // ---- Activity photo slots ----
@@ -424,7 +482,7 @@ function render(slot) {
   const thumbs = slot.el.querySelector(".thumbs");
   thumbs.replaceChildren(...slot.photos.map((p, i) => {
     const t = document.createElement("div"); t.className = "thumb";
-    const img = document.createElement("img"); img.src = p.url; img.alt = slot.name + " photo " + (i + 1);
+    const img = document.createElement("img"); img.src = p.url || "data:,"; img.alt = slot.name + " photo " + (i + 1);
     img.onerror = () => { img.remove(); const s = document.createElement("span"); s.className = "busy"; s.textContent = p.file.name.slice(0, 14); t.prepend(s); };
     const x = document.createElement("button"); x.type = "button"; x.textContent = "×"; x.setAttribute("aria-label", "Remove photo " + (i + 1));
     x.onclick = () => { URL.revokeObjectURL(p.url); slot.photos.splice(i, 1); render(slot); };
@@ -516,7 +574,8 @@ $("uploadForm").addEventListener("submit", async e => {
     short.el.scrollIntoView({behavior: "smooth", block: "center"}); return;
   }
   const tpl = $("template").files[0];
-  if (college() && !tpl) { msg(box, "Choose your college's report template, or pick the standard format.", "error"); return; }
+  const savedTpl = !tpl && editing && editing.template.length ? editing.template.map(t => t.id) : null;
+  if (college() && !tpl && !savedTpl) { msg(box, "Choose your college's report template, or pick the standard format.", "error"); return; }
   if (tpl && tpl.size > MAX_FILE) { msg(box, "Template file is over 10 MB.", "error"); return; }
 
   lock(true);
@@ -526,16 +585,18 @@ $("uploadForm").addEventListener("submit", async e => {
     await Promise.all(slots.flatMap(s => s.photos.map(p => p.ready)));
     const gone = slots.find(s => s.photos.length < MIN);
     if (gone) { gone.el.scrollIntoView({behavior: "smooth", block: "center"}); throw new Error(`A photo for "${gone.name}" couldn't be used, so it now has fewer than ${MIN}. Add another photo.`); }
-    const {token} = await retry(() => api("POST", {action: "start", usn: student.usn}));
+    const token = editing ? editing.token : (await retry(() => api("POST", {action: "start", usn: student.usn}))).token;
 
     // Build the upload queue.
     const jobs = [];
     const files = {};
     slots.forEach(s => {
       files[s.key] = {photos: [], cert: ""};
-      s.photos.forEach((p, i) => jobs.push({slot: s.key, blob: p.blob, label: `photo ${i + 1} of "${s.name}" (${p.file.name})`, name: `${student.usn}_${s.key}_${i + 1}${ext(p.blob)}`, put: id => files[s.key].photos[i] = id}));
-      if (s.cert) jobs.push({slot: s.key, blob: s.cert, label: `the certificate for "${s.name}" (${s.cert.name})`, name: "certificate_" + s.cert.name, put: id => files[s.key].cert = id});
+      s.photos.forEach((p, i) => p.existing ? (files[s.key].photos[i] = p.id) : jobs.push({slot: s.key, blob: p.blob, label: `photo ${i + 1} of "${s.name}" (${p.file.name})`, name: `${student.usn}_${s.key}_${i + 1}${ext(p.blob)}`, put: id => files[s.key].photos[i] = id}));
+      if (s.cert && s.cert.existing) files[s.key].cert = s.cert.id;
+      else if (s.cert) jobs.push({slot: s.key, blob: s.cert, label: `the certificate for "${s.name}" (${s.cert.name})`, name: "certificate_" + s.cert.name, put: id => files[s.key].cert = id});
     });
+    if (college() && savedTpl) files.template = savedTpl;
     if (college() && tpl) {
       let tplFile;
       try { tplFile = await inMemory(tpl); }
@@ -580,6 +641,10 @@ $("uploadForm").addEventListener("submit", async e => {
       coord: $("coord").value, desig: $("desig").value,
       format: college() ? "college" : "standard", notes: $("notes").value
     }}));
+    if (r.edited) {
+      showDone(`Your changes for ${student.usn} are saved: ${r.photos} photos and ${slots.length} ${slots.length === 1 ? "certificate" : "certificates"} in total. Your report will be prepared from this latest version. You can close this page.`);
+      return;
+    }
     showDone(`${r.photos} photos and ${slots.length} ${slots.length === 1 ? "certificate" : "certificates"} for ${slots.length} ${slots.length === 1 ? "activity" : "activities"} were received for ${student.usn}. Your report will be prepared from these. You can close this page.`);
   } catch (err) {
     const m = errText(err);
@@ -603,7 +668,7 @@ window.addEventListener("beforeunload", e => { if (uploading) { e.preventDefault
 function lock(on) {
   uploading = on;
   $("submitBtn").disabled = on;
-  $("submitBtn").textContent = on ? "Uploading…" : "Submit";
+  $("submitBtn").textContent = on ? "Uploading…" : (editing ? "Save changes" : "Submit");
   $("progressBox").classList.toggle("hidden", !on);
   document.querySelectorAll("#uploadForm input:not([readonly]), #uploadForm button:not(#submitBtn), #uploadForm textarea").forEach(el => el.disabled = on);
 }
